@@ -3,6 +3,7 @@
 Only responses are deliberately dropped. Original writes still use real HTTP
 and SQLite. This is not production, PostgreSQL, cross-browser or load testing.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -76,7 +77,7 @@ def run():
                     page.locator('#archived-box summary').first.click()
                     db = workspace.path/old/'upgrade.db'
                     def ledger():
-                        with sqlite3.connect(db) as connection:
+                        with closing(sqlite3.connect(db)) as connection:
                             return '\n'.join(connection.iterdump())
                     before = ledger()
                     looked_up = []

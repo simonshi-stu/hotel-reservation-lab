@@ -1,5 +1,6 @@
 """Independent black-box checks; candidate source is read-only."""
 import os, sys, json, sqlite3, tempfile, hashlib, multiprocessing as mp, time, traceback, random
+from contextlib import closing
 from pathlib import Path
 from dataclasses import replace
 from datetime import date, timedelta
@@ -162,7 +163,7 @@ def main():
    ]
    for i,(name,sql) in enumerate(mutations):
     s=store('corrupt'+str(i));s.reserve(req())
-    with sqlite3.connect(s.path) as c:c.executescript(sql)
+    with closing(sqlite3.connect(s.path)) as c:c.executescript(sql)
     try:
      result=s.reconcile();results.append({'mutation':name,'returned_unhealthy':not result['healthy'],'report':result})
     except Exception as e:

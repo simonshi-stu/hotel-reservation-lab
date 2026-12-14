@@ -79,11 +79,16 @@ class SQLiteHotel:
             connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=self.timeout_ms / 1000)
         else:
             connection = sqlite3.connect(self.path, isolation_level=None, timeout=self.timeout_ms / 1000)
-        connection.row_factory = sqlite3.Row
-        connection.execute('PRAGMA foreign_keys=ON')
-        connection.execute(f'PRAGMA busy_timeout={self.timeout_ms}')
-        if read_only:
-            connection.execute('PRAGMA query_only=ON')
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA foreign_keys=ON')
+            connection.execute(f'PRAGMA busy_timeout={self.timeout_ms}')
+            if read_only:
+                connection.execute('PRAGMA query_only=ON')
+        except BaseException:
+            # Do not leave the file handle to the garbage collector (locks the file on Windows).
+            connection.close()
+            raise
         return connection
 
     @contextmanager
