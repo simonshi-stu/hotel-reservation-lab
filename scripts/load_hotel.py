@@ -19,6 +19,7 @@ Synthetic data only; servers bind to 127.0.0.1 and stop when the script ends.
     python scripts/load_hotel.py --instances 4 --guests 600 --concurrency 64
 """
 import argparse
+from contextlib import closing
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -57,6 +58,11 @@ def scenario():
             'room_types': [types[c] for c in counts], 'rooms': rooms,
             'daily_resources': [{'date': d, 'cots': 10, 'extra_beds': 10} for d in days],
             'allowed_upgrades': week['allowed_upgrades'], 'daily_rates': [], 'protection': [], 'requests': []}
+
+
+def read_only(db):
+    # sqlite3's own context manager only commits; close explicitly so Windows can delete the file.
+    return closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True))
 
 
 class Stats:
@@ -196,7 +202,7 @@ def last_rooms(args, ports, db):
         outcome = (status, body.get('request_id') if status == 201 else body['error']['code'])
         assert by_key.setdefault(key, outcome) == outcome, f'key {key} got two different answers'
     booked = sum(1 for status, _ in by_key.values() if status == 201)
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+    with read_only(db) as c:
         stored = c.execute("SELECT COUNT(*) FROM bookings WHERE status='BOOKED'").fetchone()[0]
         night = (START + timedelta(days=3)).isoformat()
         occupied = c.execute('SELECT COUNT(*) FROM active_room_nights WHERE night=?', (night,)).fetchone()[0]
@@ -218,7 +224,7 @@ def retry_storm(args, ports, db):
     elapsed = time.perf_counter() - started
     ids = {body.get('request_id') for status, body in results if status == 201}
     assert len(ids) == 1 and all(status == 201 for status, _ in results), 'retry storm created duplicates or errors'
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+    with read_only(db) as c:
         nights = c.execute('SELECT COUNT(*) FROM active_room_nights WHERE request_id=?', (ids.pop(),)).fetchone()[0]
     assert nights == 1
     return {'scenario': '重试风暴（同一个键）', 'same_request_sent': args.storm, 'distinct_bookings': 1,
@@ -281,7 +287,7 @@ def channel_storm(args, ports, db):
         assert status == 200, (status, body)
         if not body['replayed']:
             outcomes[body['outcome']] += 1
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+    with read_only(db) as c:
         c.row_factory = sqlite3.Row
         final = {r['external_id']: dict(r) for r in c.execute("SELECT * FROM channel_reservations WHERE channel='OTA'")}
         sold = c.execute("SELECT SUM(sold), SUM(allotment) FROM channel_allotments WHERE channel='OTA'").fetchone()
@@ -312,7 +318,7 @@ def night_audit(args, ports, db):
     client = Client(ports, stats)
     business_date = START + timedelta(days=3)
     now = datetime.combine(business_date + timedelta(days=1), datetime.min.time(), TZ).replace(hour=7)
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+    with read_only(db) as c:
         before = c.execute("SELECT COUNT(*) FROM folio_entries WHERE kind='NO_SHOW_FEE'").fetchone()[0]
     started = time.perf_counter()
     with ThreadPoolExecutor(len(ports)) as pool:
@@ -321,7 +327,7 @@ def night_audit(args, ports, db):
                                                           port=port, now=now), ports))
     elapsed = time.perf_counter() - started
     charged = sum(body['charged'] for _, body in results)
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+    with read_only(db) as c:
         fees = c.execute("SELECT COUNT(*) FROM folio_entries WHERE kind='NO_SHOW_FEE'").fetchone()[0] - before
     assert charged == fees, 'reported and stored no-show fees differ'
     return {'scenario': '夜审：所有实例同时跑 no-show', 'instances': len(ports), 'no_shows_charged': charged,
@@ -338,7 +344,7 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=20261214)
     parser.add_argument('--output')
     args = parser.parse_args(argv)
-    with tempfile.TemporaryDirectory(prefix='hotel-load-') as folder:
+    with tempfile.TemporaryDirectory(prefix='hotel-load-', ignore_cleanup_errors=True) as folder:
         processes, ports = start_servers(folder, args.instances)
         db = (Path(folder) / 'hotel.db').as_posix()
         try:
