@@ -9,12 +9,14 @@ from datetime import date
 import hashlib
 import json
 from pathlib import Path
+import random
 import sqlite3
+import time
 from urllib.parse import quote
 
 from .allocation import BookingRequest, Decision
 from .scenario import build_allocator
-from .sqlite_schema import STATEMENTS, VERSION
+from .sqlite_schema import STATEMENTS, V2_STATEMENTS, VERSION
 
 
 class IdempotencyConflict(ValueError):
@@ -35,6 +37,19 @@ class DatabaseBusy(RuntimeError):
 
 class DataIntegrityError(RuntimeError):
     pass
+
+
+def is_busy(exc):
+    """Lock contention check that also works on Python 3.10.
+
+    sqlite3.SQLITE_BUSY and OperationalError.sqlite_errorcode only exist from
+    Python 3.11; older versions only expose the message text.
+    """
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 255) in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
+    text = str(exc).lower()
+    return 'locked' in text or 'busy' in text
 
 
 def canonical(value):
@@ -72,6 +87,9 @@ class SQLiteHotel:
             raise ValueError('timeout_ms must be a positive integer')
         self.path = Path(path).resolve()
         self.timeout_ms = timeout_ms
+        # Extra time to keep retrying BEGIN IMMEDIATE with jitter after busy_timeout
+        # expires. 0 keeps the original fail-fast behaviour; servers set a few seconds.
+        self.begin_retry_seconds = 0.0
 
     def connect(self, read_only=False):
         if read_only:
@@ -95,12 +113,12 @@ class SQLiteHotel:
     def transaction(self):
         connection = self.connect()
         try:
-            connection.execute('BEGIN IMMEDIATE')
+            self._begin_immediate(connection)
             yield connection
             connection.commit()
         except sqlite3.OperationalError as exc:
             connection.rollback()
-            if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if is_busy(exc):
                 raise DatabaseBusy('database busy; retry the same request ID and body') from None
             raise
         except BaseException:
@@ -108,6 +126,24 @@ class SQLiteHotel:
             raise
         finally:
             connection.close()
+
+    def _begin_immediate(self, connection):
+        """Nothing has run yet when BEGIN fails, so retrying it is always safe.
+
+        SQLite's busy handler is not fair under many waiting writers; random
+        jitter spreads retries so one request is not starved indefinitely.
+        """
+        deadline = time.monotonic() + self.begin_retry_seconds
+        delay = 0.005
+        while True:
+            try:
+                connection.execute('BEGIN IMMEDIATE')
+                return
+            except sqlite3.OperationalError as exc:
+                if not is_busy(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(random.uniform(0, delay))
+                delay = min(delay * 2, 0.2)
 
     @contextmanager
     def read_snapshot(self):
@@ -142,6 +178,14 @@ class SQLiteHotel:
                 connection.executemany('INSERT INTO auxiliary_inventory(night,cot_capacity,extra_capacity) VALUES(?,?,?)',
                     [(day.isoformat(), planner.capacities['cots'][day], planner.capacities['extra_beds'][day]) for day in planner.days])
                 connection.execute(f'PRAGMA user_version={VERSION}')
+            elif version == 1:
+                # v1 -> v2: only new tables and triggers; existing rows are not rewritten.
+                for statement in V2_STATEMENTS:
+                    connection.execute(statement)
+                connection.execute(f'PRAGMA user_version={VERSION}')
+                stored_config, stored_mode = self._configuration(connection)
+                if canonical(stored_config) != document or stored_mode != mode:
+                    raise ValueError('database already initialized with a different inventory or policy')
             else:
                 stored_config, stored_mode = self._configuration(connection)
                 if canonical(stored_config) != document or stored_mode != mode:
@@ -166,7 +210,7 @@ class SQLiteHotel:
             try:
                 journal_mode = connection.execute('PRAGMA journal_mode=WAL').fetchone()[0]
             except sqlite3.OperationalError as exc:
-                if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                if not is_busy(exc):
                     raise
                 # Schema/configuration already committed. A reader can prevent
                 # this optional mode change; do not falsely report rollback.
@@ -226,67 +270,74 @@ class SQLiteHotel:
         return row
 
     def reserve(self, request):
-        document = canonical(request_document(request))
-        identity = digest(document)
         with self.transaction() as connection:
-            config, mode = self._configuration(connection)
-            old = connection.execute('SELECT * FROM bookings WHERE request_id=?', (request.request_id,)).fetchone()
-            if old is not None:
-                if old['request_sha256'] != identity or old['request_json'] != document:
-                    raise IdempotencyConflict('request ID already used for different content')
-                return self._public(old)
-            planner = self._planner(connection, config, mode)
-            decision = planner.allocate(request)
-            status = 'BOOKED' if decision.accepted else 'REJECTED'
-            connection.execute('INSERT INTO bookings(request_id,request_json,request_sha256,decision_json,status) VALUES(?,?,?,?,?)',
-                (request.request_id, document, identity, canonical(decision.to_dict()), status))
-            self._checkpoint('reserve_after_record', connection)
-            if decision.accepted:
-                for night in decision.nights:
-                    cursor = connection.execute('''UPDATE auxiliary_inventory SET cots_used=cots_used+?,extras_used=extras_used+?
-                        WHERE night=? AND cots_used+?<=cot_capacity AND extras_used+?<=extra_capacity''',
-                        (decision.cots, decision.extra_beds, night, decision.cots, decision.extra_beds))
-                    if cursor.rowcount != 1:
-                        raise DataIntegrityError('auxiliary inventory changed or is incomplete')
-                    connection.execute('INSERT INTO booking_nights VALUES(?,?,?,?,?)',
-                        (request.request_id, decision.room_id, night, decision.cots, decision.extra_beds))
-                    connection.execute('INSERT INTO active_room_nights VALUES(?,?,?)', (decision.room_id, night, request.request_id))
-                    self._checkpoint('reserve_after_night', connection)
-            connection.execute('INSERT INTO reservation_events(request_id,event_type) VALUES(?,?)', (request.request_id, status))
-            result = self._public(self._fetch(connection, request.request_id))
+            result = self._reserve_in(connection, request)
             self._checkpoint('reserve_before_commit', connection)
         self._checkpoint('reserve_after_commit', None)
         return result
 
+    def _reserve_in(self, connection, request):
+        """Reserve inside the caller's write transaction so callers can compose operations."""
+        document = canonical(request_document(request))
+        identity = digest(document)
+        config, mode = self._configuration(connection)
+        old = connection.execute('SELECT * FROM bookings WHERE request_id=?', (request.request_id,)).fetchone()
+        if old is not None:
+            if old['request_sha256'] != identity or old['request_json'] != document:
+                raise IdempotencyConflict('request ID already used for different content')
+            return self._public(old)
+        planner = self._planner(connection, config, mode)
+        decision = planner.allocate(request)
+        status = 'BOOKED' if decision.accepted else 'REJECTED'
+        connection.execute('INSERT INTO bookings(request_id,request_json,request_sha256,decision_json,status) VALUES(?,?,?,?,?)',
+            (request.request_id, document, identity, canonical(decision.to_dict()), status))
+        self._checkpoint('reserve_after_record', connection)
+        if decision.accepted:
+            for night in decision.nights:
+                cursor = connection.execute('''UPDATE auxiliary_inventory SET cots_used=cots_used+?,extras_used=extras_used+?
+                    WHERE night=? AND cots_used+?<=cot_capacity AND extras_used+?<=extra_capacity''',
+                    (decision.cots, decision.extra_beds, night, decision.cots, decision.extra_beds))
+                if cursor.rowcount != 1:
+                    raise DataIntegrityError('auxiliary inventory changed or is incomplete')
+                connection.execute('INSERT INTO booking_nights VALUES(?,?,?,?,?)',
+                    (request.request_id, decision.room_id, night, decision.cots, decision.extra_beds))
+                connection.execute('INSERT INTO active_room_nights VALUES(?,?,?)', (decision.room_id, night, request.request_id))
+                self._checkpoint('reserve_after_night', connection)
+        connection.execute('INSERT INTO reservation_events(request_id,event_type) VALUES(?,?)', (request.request_id, status))
+        return self._public(self._fetch(connection, request.request_id))
+
     def cancel(self, request_id):
         with self.transaction() as connection:
-            self._configuration(connection)
-            row = self._fetch(connection, request_id)
-            if row['status'] == 'CANCELLED':
-                return self._public(row)
-            if row['status'] != 'BOOKED':
-                raise InvalidBookingState('only a BOOKED reservation can be cancelled')
-            decision = json.loads(row['decision_json'])
-            history = connection.execute('SELECT * FROM booking_nights WHERE request_id=? ORDER BY night', (request_id,)).fetchall()
-            expected = {(decision['room_id'], night, decision['cots'], decision['extra_beds']) for night in decision['nights']}
-            actual = {(n['room_id'], n['night'], n['cots'], n['extra_beds']) for n in history}
-            active = {(n['room_id'], n['night']) for n in connection.execute('SELECT * FROM active_room_nights WHERE request_id=?', (request_id,))}
-            if actual != expected or active != {(rid, night) for rid, night, _, _ in expected}:
-                raise DataIntegrityError('reservation nights are inconsistent; refusing an unsafe release')
-            for night in history:
-                connection.execute('DELETE FROM active_room_nights WHERE request_id=? AND night=?', (request_id, night['night']))
-                cursor = connection.execute('''UPDATE auxiliary_inventory SET cots_used=cots_used-?,extras_used=extras_used-?
-                    WHERE night=? AND cots_used>=? AND extras_used>=?''',
-                    (night['cots'], night['extra_beds'], night['night'], night['cots'], night['extra_beds']))
-                if cursor.rowcount != 1:
-                    raise DataIntegrityError('auxiliary release would underflow or references a missing date')
-                self._checkpoint('cancel_after_release', connection)
-            connection.execute("UPDATE bookings SET status='CANCELLED',cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE request_id=?", (request_id,))
-            connection.execute("INSERT INTO reservation_events(request_id,event_type) VALUES(?,'CANCELLED')", (request_id,))
+            result = self._cancel_in(connection, request_id)
             self._checkpoint('cancel_before_commit', connection)
-            result = self._public(self._fetch(connection, request_id))
         self._checkpoint('cancel_after_commit', None)
         return result
+
+    def _cancel_in(self, connection, request_id):
+        self._configuration(connection)
+        row = self._fetch(connection, request_id)
+        if row['status'] == 'CANCELLED':
+            return self._public(row)
+        if row['status'] != 'BOOKED':
+            raise InvalidBookingState('only a BOOKED reservation can be cancelled')
+        decision = json.loads(row['decision_json'])
+        history = connection.execute('SELECT * FROM booking_nights WHERE request_id=? ORDER BY night', (request_id,)).fetchall()
+        expected = {(decision['room_id'], night, decision['cots'], decision['extra_beds']) for night in decision['nights']}
+        actual = {(n['room_id'], n['night'], n['cots'], n['extra_beds']) for n in history}
+        active = {(n['room_id'], n['night']) for n in connection.execute('SELECT * FROM active_room_nights WHERE request_id=?', (request_id,))}
+        if actual != expected or active != {(rid, night) for rid, night, _, _ in expected}:
+            raise DataIntegrityError('reservation nights are inconsistent; refusing an unsafe release')
+        for night in history:
+            connection.execute('DELETE FROM active_room_nights WHERE request_id=? AND night=?', (request_id, night['night']))
+            cursor = connection.execute('''UPDATE auxiliary_inventory SET cots_used=cots_used-?,extras_used=extras_used-?
+                WHERE night=? AND cots_used>=? AND extras_used>=?''',
+                (night['cots'], night['extra_beds'], night['night'], night['cots'], night['extra_beds']))
+            if cursor.rowcount != 1:
+                raise DataIntegrityError('auxiliary release would underflow or references a missing date')
+            self._checkpoint('cancel_after_release', connection)
+        connection.execute("UPDATE bookings SET status='CANCELLED',cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE request_id=?", (request_id,))
+        connection.execute("INSERT INTO reservation_events(request_id,event_type) VALUES(?,'CANCELLED')", (request_id,))
+        return self._public(self._fetch(connection, request_id))
 
     def get_booking(self, request_id):
         with self.read_snapshot() as connection:
@@ -308,7 +359,7 @@ class SQLiteHotel:
                 self._checkpoint('reconcile_snapshot', connection)
                 return audit(connection, config, mode, limit)
         except sqlite3.OperationalError as exc:
-            if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if is_busy(exc):
                 raise DatabaseBusy('reconciliation temporarily blocked; retry without modifying data') from None
             return {'healthy': False, 'verification_complete': False, 'issue_count': 1,
                     'issues': ['reconciliation_unavailable:missing_or_malformed_storage'], 'truncated': False}

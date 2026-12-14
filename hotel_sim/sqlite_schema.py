@@ -1,5 +1,11 @@
-"""SQLite v1: statements execute one by one in the initialization transaction."""
-VERSION = 1
+"""SQLite schema: statements execute one by one in the initialization transaction.
+
+v1 holds inventory, bookings and history. v2 adds the operations layer used by
+hotel_sim.operations: modifications, fees, stays, channel allotments, channel
+messages and HTTP idempotency keys. v1 files are upgraded in place by appending
+V2_STATEMENTS inside the same write transaction.
+"""
+VERSION = 2
 STATEMENTS = [
 """CREATE TABLE configuration(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     mode TEXT NOT NULL, config_json TEXT NOT NULL, config_sha256 TEXT NOT NULL)""",
@@ -62,3 +68,58 @@ STATEMENTS.extend([
     "CREATE TRIGGER active_update_guard BEFORE UPDATE ON active_room_nights BEGIN SELECT RAISE(ABORT,'active nights are inserted or released'); END",
     "CREATE TRIGGER auxiliary_delete_guard BEFORE DELETE ON auxiliary_inventory BEGIN SELECT RAISE(ABORT,'inventory configuration is retained'); END",
 ])
+
+V1_STATEMENTS = list(STATEMENTS)
+
+V2_STATEMENTS = [
+# Date change = cancel old booking + create new booking, atomically. link_key is the client's idempotency key.
+"""CREATE TABLE booking_links(link_key TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('MODIFY')),
+    from_request_id TEXT NOT NULL UNIQUE REFERENCES bookings(request_id),
+    to_request_id TEXT NOT NULL UNIQUE REFERENCES bookings(request_id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    CHECK(from_request_id<>to_request_id))""",
+# One fee of each kind per booking; amounts are synthetic integer cents.
+"""CREATE TABLE folio_entries(request_id TEXT NOT NULL REFERENCES bookings(request_id),
+    kind TEXT NOT NULL CHECK(kind IN ('CANCELLATION_FEE','NO_SHOW_FEE')),
+    amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>=0),
+    basis TEXT NOT NULL, business_time TEXT NOT NULL,
+    PRIMARY KEY(request_id,kind))""",
+"""CREATE TABLE stay_events(request_id TEXT PRIMARY KEY REFERENCES bookings(request_id),
+    kind TEXT NOT NULL CHECK(kind IN ('CHECKED_IN','NO_SHOW')), business_time TEXT NOT NULL)""",
+# Room-nights a sales channel may sell per night. sold can never exceed allotment.
+"""CREATE TABLE channel_allotments(channel TEXT NOT NULL, night TEXT NOT NULL,
+    allotment INTEGER NOT NULL CHECK(typeof(allotment)='integer' AND allotment>=0),
+    sold INTEGER NOT NULL DEFAULT 0 CHECK(typeof(sold)='integer' AND sold BETWEEN 0 AND allotment),
+    PRIMARY KEY(channel,night))""",
+"""CREATE TABLE channel_reservations(channel TEXT NOT NULL, external_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=1),
+    request_id TEXT REFERENCES bookings(request_id),
+    status TEXT NOT NULL CHECK(status IN ('ACTIVE','CANCELLED','REJECTED')),
+    PRIMARY KEY(channel,external_id), UNIQUE(request_id),
+    CHECK((status='ACTIVE' AND request_id IS NOT NULL) OR status<>'ACTIVE'))""",
+"""CREATE TABLE channel_messages(channel TEXT NOT NULL, message_id TEXT NOT NULL,
+    external_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('NEW','MODIFY','CANCEL')),
+    payload_sha256 TEXT NOT NULL, outcome TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY(channel,message_id))""",
+# HTTP Idempotency-Key records shared by every server process that opens this file.
+"""CREATE TABLE idempotency_keys(idempotency_key TEXT PRIMARY KEY, scope TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('IN_PROGRESS','COMPLETED')),
+    locked_until INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    response_status INTEGER, response_json TEXT,
+    CHECK((status='COMPLETED' AND response_status IS NOT NULL AND response_json IS NOT NULL)
+       OR (status='IN_PROGRESS' AND response_status IS NULL AND response_json IS NULL)))""",
+"CREATE INDEX idempotency_created ON idempotency_keys(created_at)",
+]
+for table in ('booking_links', 'folio_entries', 'stay_events', 'channel_messages'):
+    for operation in ('UPDATE', 'DELETE'):
+        V2_STATEMENTS.append(f"CREATE TRIGGER {table}_{operation.lower()}_guard BEFORE {operation} ON {table} "
+                             "BEGIN SELECT RAISE(ABORT,'operations history is append-only'); END")
+V2_STATEMENTS.append("CREATE TRIGGER channel_allotments_delete_guard BEFORE DELETE ON channel_allotments "
+                     "BEGIN SELECT RAISE(ABORT,'allotments are retained'); END")
+V2_STATEMENTS.append("CREATE TRIGGER channel_reservations_delete_guard BEFORE DELETE ON channel_reservations "
+                     "BEGIN SELECT RAISE(ABORT,'channel reservations are retained'); END")
+STATEMENTS = V1_STATEMENTS + V2_STATEMENTS

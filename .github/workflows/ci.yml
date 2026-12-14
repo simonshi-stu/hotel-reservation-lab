@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,3 +32,5 @@ jobs:
           python scripts/audit_sqlite.py
           python scripts/audit_sqlite_crashes.py
           python scripts/audit_sqlite_state_machine.py
+      - name: Multi-process load test (small)
+        run: python -X utf8 scripts/load_hotel.py --guests 120 --storm 100 --reservations 30 --concurrency 24

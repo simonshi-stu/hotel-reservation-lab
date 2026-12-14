@@ -1,0 +1,104 @@
+{
+  "settings": {
+    "instances": 3,
+    "guests": 300,
+    "storm": 300,
+    "reservations": 60,
+    "concurrency": 48,
+    "seed": 20261214
+  },
+  "python": "3.10.4",
+  "platform": "win32",
+  "scenarios": [
+    {
+      "scenario": "抢最后几间房（多实例 + 双击）",
+      "guests": 300,
+      "requests_planned": 366,
+      "booked": 38,
+      "rejected": {
+        "NO_AVAILABILITY": 262
+      },
+      "rooms_occupied_on_peak_night": 38,
+      "requests": 374,
+      "seconds": 6.65,
+      "throughput_rps": 56.2,
+      "p50_ms": 66.7,
+      "p95_ms": 4640.8,
+      "p99_ms": 5924.5,
+      "status_counts": {
+        "201": 47,
+        "409": 327
+      },
+      "client_retries": 8
+    },
+    {
+      "scenario": "重试风暴（同一个键）",
+      "same_request_sent": 300,
+      "distinct_bookings": 1,
+      "requests": 316,
+      "seconds": 3.07,
+      "throughput_rps": 103.1,
+      "p50_ms": 3.6,
+      "p95_ms": 1376.7,
+      "p99_ms": 2652.4,
+      "status_counts": {
+        "201": 300,
+        "409": 16
+      },
+      "client_retries": 16
+    },
+    {
+      "scenario": "OTA 消息风暴（重复 + 乱序）",
+      "reservations": 60,
+      "messages_delivered": 442,
+      "applied_outcomes": {
+        "ALLOTMENT_EXHAUSTED": 10,
+        "ALREADY_INACTIVE": 6,
+        "BOOKED": 46,
+        "CANCELLED": 19,
+        "IGNORED_NOT_ACTIVE": 9,
+        "MODIFIED": 19,
+        "MODIFY_REJECTED_KEPT_ORIGINAL": 22,
+        "REJECTED_NO_ROOM": 4,
+        "STALE_REVISION": 10
+      },
+      "converged_to_last_revision": 60,
+      "modify_rejected_kept_original": 13,
+      "allotment_sold": 41,
+      "allotment_total": 84,
+      "requests": 649,
+      "seconds": 4.69,
+      "throughput_rps": 138.3,
+      "p50_ms": 9.8,
+      "p95_ms": 1493.6,
+      "p99_ms": 3917.0,
+      "status_counts": {
+        "200": 456,
+        "425": 193
+      },
+      "client_retries": 193
+    },
+    {
+      "scenario": "夜审：所有实例同时跑 no-show",
+      "instances": 3,
+      "no_shows_charged": 38,
+      "per_instance": [
+        6,
+        19,
+        13
+      ],
+      "requests": 3,
+      "seconds": 0.52,
+      "throughput_rps": 5.8,
+      "p50_ms": 473.4,
+      "p95_ms": 516.0,
+      "p99_ms": 516.0,
+      "status_counts": {
+        "200": 3
+      },
+      "client_retries": 0
+    }
+  ],
+  "audit_healthy": true,
+  "audit_issue_count": 0
+}

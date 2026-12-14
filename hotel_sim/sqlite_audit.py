@@ -154,7 +154,54 @@ def audit(connection, config, mode, limit):
     replay_active = {(rid, night, key) for (rid, night), key in replay_rooms.items()}
     if replay_active != actual_active:
         problem('event_replay_active_mismatch')
+    operations_audit(connection, bookings, expected_history, problem)
     return {'healthy': not issues, 'verification_complete': True, 'issue_count': len(issues), 'issues': issues[:limit], 'truncated': len(issues)>limit,
             'booking_status_counts': dict(sorted(Counter(row['status'] for row in bookings.values()).items())),
             'active_room_nights': len(actual_active), 'historical_room_nights': len(actual_history),
             'events': len(events), 'sqlite_version': connection.execute('SELECT sqlite_version()').fetchone()[0]}
+
+
+def operations_audit(connection, bookings, expected_history, problem):
+    """v2 checks: channel allotments, channel reservations, fees, stays and date-change links."""
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'channel_allotments' not in tables:
+        return
+    status = {key: row['status'] for key, row in bookings.items()}
+    nights_of = defaultdict(list)
+    for key, _, night, _, _ in expected_history:
+        nights_of[key].append(night)
+    expected_sold = Counter()
+    for row in connection.execute('SELECT * FROM channel_reservations'):
+        key = row['request_id']
+        if row['status'] == 'ACTIVE':
+            if status.get(key) != 'BOOKED':
+                problem('channel_active_without_booking', key)
+            for night in nights_of[key]:
+                expected_sold[row['channel'], night] += 1
+        elif key is not None and status.get(key) == 'BOOKED':
+            problem('channel_inactive_but_booked', key)
+    actual_sold = {(row['channel'], row['night']): row['sold'] for row in connection.execute('SELECT * FROM channel_allotments')}
+    for slot in set(actual_sold) | set(expected_sold):
+        if actual_sold.get(slot, 0) != expected_sold.get(slot, 0):
+            problem('channel_allotment_mismatch', '/'.join(slot))
+    events = {row['request_id']: row['kind'] for row in connection.execute('SELECT * FROM stay_events')}
+    fees = defaultdict(set)
+    for row in connection.execute('SELECT request_id,kind FROM folio_entries'):
+        fees[row['request_id']].add(row['kind'])
+        if status.get(row['request_id']) != 'CANCELLED':
+            problem('fee_on_uncancelled_booking', row['request_id'])
+    for key, kinds in fees.items():
+        if len(kinds) > 1:
+            problem('multiple_fee_kinds', key)
+        if ('NO_SHOW_FEE' in kinds) != (events.get(key) == 'NO_SHOW'):
+            problem('no_show_fee_mismatch', key)
+    for key, kind in events.items():
+        if kind == 'NO_SHOW' and 'NO_SHOW_FEE' not in fees.get(key, set()):
+            problem('no_show_fee_mismatch', key)
+        if kind == 'CHECKED_IN' and status.get(key) != 'BOOKED':
+            problem('checked_in_booking_not_active', key)
+    for row in connection.execute('SELECT * FROM booking_links'):
+        if status.get(row['from_request_id']) != 'CANCELLED':
+            problem('modified_booking_still_active', row['from_request_id'])
+        if status.get(row['to_request_id']) not in ('BOOKED', 'CANCELLED'):
+            problem('modification_target_not_booked', row['to_request_id'])

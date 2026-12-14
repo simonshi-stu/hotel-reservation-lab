@@ -10,7 +10,7 @@ import sqlite3
 
 from hotel_sim.scenario import parse_requests
 from hotel_sim.sqlite_audit import audit
-from hotel_sim.sqlite_store import (SQLiteHotel, IdempotencyConflict, DatabaseBusy,
+from hotel_sim.sqlite_store import (SQLiteHotel, IdempotencyConflict, DatabaseBusy, is_busy,
                                     DataIntegrityError, canonical, digest, request_document, inventory_document)
 
 
@@ -75,7 +75,7 @@ def lookup_operation(workspace, body, modes):
                 outcome = 'NOT_CANCELLED'
             observed_at = connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").fetchone()[0]
     except sqlite3.OperationalError as exc:
-        if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if is_busy(exc):
             raise DatabaseBusy('read snapshot busy; retry this lookup') from None
         raise RecoveryUnavailable('original database could not be verified') from exc
     except IdempotencyConflict:
