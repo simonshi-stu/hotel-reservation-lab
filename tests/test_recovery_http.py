@@ -250,7 +250,11 @@ class RecoveryHTTPTests(unittest.TestCase):
     def test_symlink_archive_is_rejected(self):
         self.reset()
         alternate = self.path/('a'*32)
-        alternate.symlink_to(self.db().parent, target_is_directory=True)
+        try:
+            alternate.symlink_to(self.db().parent, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            # Windows needs admin rights or Developer Mode to create symlinks.
+            self.skipTest(f'cannot create symlink here: {exc}')
         status, result = self.lookup(payload={**self.payload, 'generation': 'a'*32})
         self.assertEqual(status, 409, result)
         self.assertEqual(result['error']['code'], 'RECOVERY_UNAVAILABLE')

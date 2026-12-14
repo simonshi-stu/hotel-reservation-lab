@@ -14,7 +14,7 @@ def main():
     data, digest = load_scenario(args.input)
     result = simulate(data, digest)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     print(json.dumps({mode: report["summary"] for mode, report in result["policies"].items()}, ensure_ascii=False, indent=2))
 
 
