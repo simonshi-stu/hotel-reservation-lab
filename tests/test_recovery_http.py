@@ -1,5 +1,6 @@
 """Real HTTP / SQLite recovery tests; all business inputs are synthetic."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from datetime import date
 import http.client
@@ -215,8 +216,10 @@ class RecoveryHTTPTests(unittest.TestCase):
     def test_inconsistent_ledger_does_not_confirm_existing_record(self):
         self.reserve()
         self.reset()
-        with sqlite3.connect(self.db()) as connection:
-            connection.execute('UPDATE auxiliary_inventory SET cots_used=0')
+        # Close explicitly: an open handle keeps the file locked on Windows.
+        with closing(sqlite3.connect(self.db())) as connection:
+            with connection:
+                connection.execute('UPDATE auxiliary_inventory SET cots_used=0')
         before = self.ledger()
         status, result = self.lookup()
         self.assertEqual(status, 409, result)
@@ -227,7 +230,7 @@ class RecoveryHTTPTests(unittest.TestCase):
         self.reset()
         source = self.path/self.payload['generation']/'strict.db'
         # SQLite backup avoids copying potentially uncheckpointed WAL bytes.
-        with sqlite3.connect(source) as source_db, sqlite3.connect(self.db()) as dest_db:
+        with closing(sqlite3.connect(source)) as source_db, closing(sqlite3.connect(self.db())) as dest_db:
             source_db.backup(dest_db)
         status, result = self.lookup()
         self.assertEqual(status, 409, result)
